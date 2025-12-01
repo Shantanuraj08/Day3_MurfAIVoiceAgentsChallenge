@@ -1,0 +1,35 @@
+[
+  {
+    "timestamp": "2025-11-30T19:15:36.635653",
+    "mood": "Good",
+    "energy": "Five out of ten",
+    "stresses": "",
+    "goals": [
+      "Configure the front end of the agent",
+      "Eat Maggi"
+    ],
+    "agent_summary": "The user is feeling good with moderate energy and plans to configure the agent's front end and eat Maggi today."
+  },
+  {
+    "timestamp": "2025-11-30T19:17:37.814428",
+    "mood": "Pretty bad",
+    "energy": "One out of ten",
+    "stresses": "A little stressed",
+    "goals": [
+      "Change the voice of the agent",
+      "Go for a walk"
+    ],
+    "agent_summary": "The user is feeling pretty bad with very low energy and some stress, and plans to change the agent's voice and go for a walk today."
+  },
+  {
+    "timestamp": "2025-11-30T19:37:12.995757",
+    "mood": "Good",
+    "energy": "Seven out of ten",
+    "stresses": "Concern about agent not using past data",
+    "goals": [
+      "Investigate past data fetching problem",
+      "Change the agent's voice"
+    ],
+    "agent_summary": "The user is feeling good with good energy, is concerned about the agent not using past data, and plans to investigate the data fetching problem and change the agent's voice today."
+  }
+]

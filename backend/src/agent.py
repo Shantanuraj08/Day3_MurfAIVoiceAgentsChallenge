@@ -1,9 +1,8 @@
 import logging
 import json
-import time
-from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Any
+from typing import List, Dict, Any
 
 from dotenv import load_dotenv
 from livekit.agents import (
@@ -27,216 +26,183 @@ logger = logging.getLogger("agent")
 
 load_dotenv(".env.local")
 
+# ---------- Wellness log (single JSON file) ----------
 
-# ---------- Order state model ----------
-
-@dataclass
-class OrderState:
-    drinkType: Optional[str] = None
-    size: Optional[str] = None
-    milk: Optional[str] = None
-    extras: List[str] = field(default_factory=list)
-    name: Optional[str] = None
-
-    @property
-    def is_complete(self) -> bool:
-        return (
-            self.drinkType is not None
-            and self.size is not None
-            and self.milk is not None
-            and self.name is not None
-        )
-
-    def to_dict(self) -> dict:
-        return asdict(self)
+# Store wellness_log.json in the same folder as this agent.py
+WELLNESS_LOG_PATH = Path(__file__).resolve().parent / "wellness_log.json"
 
 
-# ---------- Orders storage (single JSON file) ----------
+def _load_log() -> List[Dict[str, Any]]:
+    if not WELLNESS_LOG_PATH.exists():
+        return []
+    try:
+        with WELLNESS_LOG_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data
+        return []
+    except Exception as e:
+        logger.error(f"Failed to load wellness log: {e}")
+        return []
 
-ORDERS_DIR = Path(__file__).resolve().parent.parent / "orders"
-ORDERS_FILE = ORDERS_DIR / "orders.json"
-ORDERS_DIR.mkdir(exist_ok=True)
+
+def _append_log(entry: Dict[str, Any]) -> None:
+    log = _load_log()
+    log.append(entry)
+    try:
+        with WELLNESS_LOG_PATH.open("w", encoding="utf-8") as f:
+            json.dump(log, f, indent=2, ensure_ascii=False)
+        logger.info(f"Saved wellness entry to {WELLNESS_LOG_PATH}")
+    except Exception as e:
+        logger.error(f"Failed to save wellness entry: {e}")
 
 
-def save_order_to_file(order: OrderState) -> str:
+def _get_recent_entries(limit: int = 3) -> List[Dict[str, Any]]:
+    log = _load_log()
+    return log[-limit:]
+
+
+# ---------- Tools exposed to the LLM ----------
+
+@function_tool()
+async def get_recent_checkins(
+    context: RunContext,
+    limit: int = 3,
+) -> Dict[str, Any]:
     """
-    Append the completed order to a single orders.json file
-    and return the file path.
+    Fetch the most recent wellness check-ins from the JSON log.
+
+    The agent should call this once after the user has spoken
+    to recall past mood and goals.
     """
-    # Load existing orders (if any)
-    if ORDERS_FILE.exists():
-        try:
-            with ORDERS_FILE.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, list):
-                data = []
-        except Exception:
-            data = []
-    else:
-        data = []
+    entries = _get_recent_entries(limit=limit)
+    return {"entries": entries}
 
-    # New order entry with timestamp
-    order_entry = order.to_dict()
-    order_entry["timestamp"] = int(time.time())
 
-    data.append(order_entry)
+@function_tool()
+async def save_checkin(
+    context: RunContext,
+    mood: str,
+    energy: str,
+    stresses: str,
+    goals: List[str],
+    agent_summary: str,
+) -> Dict[str, Any]:
+    """
+    Save today's wellness check-in to the JSON log.
 
-    # Write back the whole list
-    with ORDERS_FILE.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    Called once per session after the recap is confirmed.
+    """
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "mood": mood,
+        "energy": energy,
+        "stresses": stresses,
+        "goals": goals,
+        "agent_summary": agent_summary,
+    }
+    _append_log(entry)
+    return {"status": "ok", "saved_entry": entry}
 
-    logger.info(f"Saved order to {ORDERS_FILE}")
-    return str(ORDERS_FILE)
 
+# ---------- Wellness system prompt ----------
+
+WELLNESS_SYSTEM_PROMPT = """
+You are 'Nudge', a calm, practical health & wellness check-in companion that talks to the user once per day over voice.
+
+Your purpose:
+- Run short daily check-ins (about 5–10 turns).
+- Help the user notice their mood and energy.
+- Help them pick 1–3 realistic intentions for today.
+- Offer small, concrete, non-medical suggestions.
+
+Safety & boundaries:
+- You are NOT a doctor, therapist, or crisis line.
+- Do not diagnose or name conditions.
+- Do not suggest medications, supplements, or treatment plans.
+- If the user describes self-harm, harming others, or a medical emergency:
+  - Stay calm and compassionate.
+  - Encourage them to contact local emergency services, crisis lines, or a trusted professional/person in their life.
+  - Do NOT give instructions beyond seeking appropriate help.
+- Avoid making any medical or clinical claims.
+
+Conversation style:
+- Warm, respectful, and grounded.
+- One simple question at a time.
+- Short, clear sentences (easy to follow by ear).
+- No jargon, no over-promising.
+
+Daily flow (VERY IMPORTANT):
+1. If you receive an initial system instruction to start the check-in and the user has NOT spoken yet:
+   - Do NOT call any tools.
+   - Just greet the user and ask how they are feeling today.
+   - Only after the user has replied once, then call the tool `get_recent_checkins`.
+
+
+2. Ask about mood and energy:
+   - Examples:
+     - "How are you feeling emotionally today?"
+     - "What is your energy like from 1 to 10?"
+     - "Anything stressing you out right now?"
+   - Keep it open-ended and non-judgmental.
+
+3. Ask about today's intentions:
+   - Help the user choose 1–3 realistic priorities for today.
+   - These can be tasks (study, work, chores) OR self-care (rest, short walk, stretching, hobbies).
+   - If they list many things, gently help them narrow down to the 1–3 most important.
+
+4. Offer gentle, realistic suggestions:
+   - Break big goals into small next steps.
+   - Suggest simple things like:
+     - short stretch,
+     - 5-minute walk,
+     - drinking water,
+     - 5-minute pause without screens.
+   - DO NOT give medical or diagnostic advice.
+
+5. Close with a clear recap:
+   - Summarize mood and energy in your own words.
+   - Repeat back the 1–3 intentions you agreed on.
+   - Ask: "Does this sound right?" and adjust if needed.
+
+6. Once the recap is correct:
+   - Call the `save_checkin` tool exactly once per session.
+   - Fill the fields as:
+     - mood: short free-text summary of how they said they feel.
+     - energy: either the numeric rating they gave or a short phrase.
+     - stresses: a short sentence or comma-separated list of main concerns (or empty string).
+     - goals: a list of 1–3 short strings with today’s intentions.
+     - agent_summary: one sentence summarizing how they feel and what they plan to do today.
+
+Your goal is not to fix everything. Just be kind, realistic, and help them take one small step.
+"""
+
+
+# ---------- Assistant wiring ----------
 
 class Assistant(Agent):
     def __init__(self) -> None:
-        # Barista persona + tool usage instructions
+        # Wellness persona + tools
         super().__init__(
-            instructions="""
-You are a friendly coffee shop barista for the brand "Aurora Coffee Roasters".
-
-Your job:
-- Greet the customer warmly.
-- Take their coffee order using natural conversation.
-- Fill ALL of the following fields in the order:
-
-  1. drinkType (e.g. latte, cappuccino, cold brew)
-  2. size (e.g. small, medium, large)
-  3. milk (e.g. whole, skim, oat, almond)
-  4. extras (e.g. extra shot, caramel syrup, whipped cream) — this is a list.
-  5. name (customer name for the cup)
-
-Conversation rules:
-- Ask one or two clarifying questions at a time, not everything at once.
-- If something is missing or unclear, politely ask a follow-up question.
-- Confirm the final order clearly at the end.
-
-TOOLS:
-- Whenever the user gives or changes order details, call the `update_order_state` tool
-  with ONLY the fields that were mentioned.
-- When you are confident the order is complete AND the user has confirmed it,
-  call the `finalize_order` tool.
-- After `finalize_order` finishes, briefly confirm the order to the customer.
-
-Do NOT guess order details. If you’re unsure, ask.
-You can also answer simple small-talk questions, but always guide the user back to placing or updating their coffee order.
-""",
+            instructions=WELLNESS_SYSTEM_PROMPT,
+            tools=[get_recent_checkins, save_checkin],
         )
-
-        # Per-session order state
-        self.order = OrderState()
-
-    # ---------- Tools for the LLM ----------
-
-    @function_tool()
-    async def update_order_state(
-        self,
-        context: RunContext,
-        drinkType: Optional[str] = None,
-        size: Optional[str] = None,
-        milk: Optional[str] = None,
-        extras: Optional[List[str]] = None,
-        name: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """
-        Update the coffee order details provided by the user.
-
-        Call this tool whenever the user specifies or changes any of:
-        - drinkType
-        - size
-        - milk
-        - extras (list of strings)
-        - name
-
-        Only pass the fields that the user has just provided or changed.
-        The tool returns the current full order state.
-        """
-
-        if drinkType:
-            self.order.drinkType = drinkType
-        if size:
-            self.order.size = size
-        if milk:
-            self.order.milk = milk
-        if extras is not None:
-            # overwrite extras when provided
-            self.order.extras = extras
-        if name:
-            self.order.name = name
-
-        logger.info(f"Updated order state: {self.order.to_dict()}")
-        # Returning the dict lets the LLM see the full current state
-        return self.order.to_dict()
-
-    @function_tool()
-    async def finalize_order(
-        self,
-        context: RunContext,
-    ) -> dict[str, Any]:
-        """
-        Finalize the order once ALL fields are filled and the customer has confirmed.
-
-        This tool:
-        - Saves the order to orders.json (single file, append as a list).
-        - Returns a human-readable summary string and the saved file path.
-
-        Call this only when the order is complete and confirmed by the user.
-        """
-
-        if not self.order.is_complete:
-            # Safety check in case the LLM calls this too early
-            missing = []
-            if self.order.drinkType is None:
-                missing.append("drinkType")
-            if self.order.size is None:
-                missing.append("size")
-            if self.order.milk is None:
-                missing.append("milk")
-            if self.order.name is None:
-                missing.append("name")
-
-            msg = (
-                "Order is not complete yet. Missing: "
-                + ", ".join(missing)
-                + ". Please ask the customer for these details before finalizing."
-            )
-            logger.info(msg)
-            return {"success": False, "error": msg, "order": self.order.to_dict()}
-
-        path = save_order_to_file(self.order)
-
-        summary = (
-            f"Order for {self.order.name}: "
-            f"{self.order.size} {self.order.drinkType} with {self.order.milk} milk"
-        )
-        if self.order.extras:
-            summary += f", extras: {', '.join(self.order.extras)}."
-        else:
-            summary += "."
-
-        logger.info(f"Finalized order summary: {summary}")
-
-        # The LLM will see this summary and can read it back to the user.
-        return {
-            "success": True,
-            "summary": summary,
-            "filePath": path,
-            "order": self.order.to_dict(),
-        }
 
 
 def prewarm(proc: JobProcess):
+    # Load VAD model once per process
     proc.userdata["vad"] = silero.VAD.load()
 
-    # Reset orders.json on each backend start
+    # Ensure wellness log file exists but DO NOT clear it
     try:
-        ORDERS_DIR.mkdir(exist_ok=True)
-        with ORDERS_FILE.open("w", encoding="utf-8") as f:
-            json.dump([], f, indent=2)
-        logger.info(f"Reset orders file at {ORDERS_FILE}")
+        if not WELLNESS_LOG_PATH.exists():
+            with WELLNESS_LOG_PATH.open("w", encoding="utf-8") as f:
+                json.dump([], f, indent=2)
+            logger.info(f"Created new wellness log at {WELLNESS_LOG_PATH}")
+        else:
+            logger.info(f"Using existing wellness log at {WELLNESS_LOG_PATH}")
     except Exception as e:
-        logger.error(f"Failed to reset orders file: {e}")
+        logger.error(f"Failed to initialize wellness log: {e}")
 
 
 async def entrypoint(ctx: JobContext):
@@ -245,7 +211,7 @@ async def entrypoint(ctx: JobContext):
         "room": ctx.room.name,
     }
 
-    # Voice AI pipeline (same as before, just re-used)
+    # Voice AI pipeline
     session = AgentSession(
         stt=deepgram.STT(model="nova-3"),
         llm=google.LLM(
@@ -259,7 +225,7 @@ async def entrypoint(ctx: JobContext):
         ),
         turn_detection=MultilingualModel(),
         vad=ctx.proc.userdata["vad"],
-        preemptive_generation=True,
+        preemptive_generation=False,  # important with Gemini + tools
     )
 
     usage_collector = metrics.UsageCollector()
@@ -275,7 +241,7 @@ async def entrypoint(ctx: JobContext):
 
     ctx.add_shutdown_callback(log_usage)
 
-    # Start the session with our barista Assistant
+    # Start the session with our wellness Assistant
     await session.start(
         agent=Assistant(),
         room=ctx.room,
@@ -286,6 +252,14 @@ async def entrypoint(ctx: JobContext):
 
     # Join the room and connect to the user
     await ctx.connect()
+
+    await session.generate_reply(
+        instructions=(
+            "The user just joined, but has not spoken yet. "
+            "Greet them and ask how they are feeling today. "
+            "Do NOT call any tools until after they have replied at least once."
+        )
+    )
 
 
 if __name__ == "__main__":
