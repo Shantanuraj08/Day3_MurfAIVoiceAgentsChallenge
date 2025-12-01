@@ -70,7 +70,6 @@ Each session entry should at least contain:
 - Optional: a short agent-generated summary sentence
 
 You can choose the exact schema, but keep it consistent and human-readable.
-```
 
 #### Resources:
 - https://docs.livekit.io/agents/build/tools/
@@ -79,6 +78,9 @@ You can choose the exact schema, but keep it consistent and human-readable.
 - https://github.com/livekit/agents/blob/main/examples/drive-thru/agent.py
 
   **To run refer to READMETORUN.MD**
+```
+
+
 
 **This is yet to be implemented**
 
